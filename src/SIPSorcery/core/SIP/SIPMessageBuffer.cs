@@ -127,7 +127,7 @@ namespace SIPSorcery.SIP
                 }
 
                 sipMessage.FirstLine = sipEncoding.GetString(buffer, 0, endFirstLinePosn + 1).TrimEnd('\r', '\n');
-                sipMessage.SIPMessageType = sipMessage.FirstLine.StartsWith(SIP_RESPONSE_PREFIX)
+                sipMessage.SIPMessageType = sipMessage.FirstLine.StartsWith(SIP_RESPONSE_PREFIX, StringComparison.Ordinal)
                     ? SIPMessageTypesEnum.Response
                     : SIPMessageTypesEnum.Request;
 

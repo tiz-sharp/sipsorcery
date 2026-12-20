@@ -808,6 +808,15 @@ namespace SIPSorcery.SIP
         }
 
         /// <summary>
+        /// Whether a header's host starts with the IPv4 or IPv6 "any" address, which asks the transport to fill in the
+        /// address the message is sent from.
+        /// </summary>
+        /// <param name="host">The host of a header's URI, or a Via's contact address.</param>
+        /// <returns>True if the host is a placeholder for the transport to fill in.</returns>
+        internal static bool IsPlaceholderHost(string host) =>
+            host.StartsWith("0.0.0.0", StringComparison.Ordinal) || host.StartsWith("::", StringComparison.Ordinal);
+
+        /// <summary>
         /// Checks specific SIP headers for "0.0.0.0" or "::0" strings and where found replaces them with the socket that the
         /// request or response is being sent from. This mechanism is used to allow higher level agents to indicate they want to defer
         /// the setting of those header fields to the transport class.
@@ -822,8 +831,7 @@ namespace SIPSorcery.SIP
             SIPHeader copy = null;
 
             // Top Via header.
-            if (header.Vias.TopViaHeader.ContactAddress.StartsWith(IPAddress.Any.ToString()) ||
-                header.Vias.TopViaHeader.ContactAddress.StartsWith(IPAddress.IPv6Any.ToString()))
+            if (IsPlaceholderHost(header.Vias.TopViaHeader.ContactAddress))
             {
                 copy = copy ?? header.Copy();
                 copy.Vias.Via[0].Host = sendFromEndPoint.Address.ToString();
@@ -837,8 +845,7 @@ namespace SIPSorcery.SIP
             }
 
             // From header.
-            if (header.From.FromURI.Host.StartsWith(IPAddress.Any.ToString()) ||
-                header.From.FromURI.Host.StartsWith(IPAddress.IPv6Any.ToString()))
+            if (IsPlaceholderHost(header.From.FromURI.Host))
             {
                 copy = copy ?? header.Copy();
                 copy.From.FromURI.Host = sendFromEndPoint.ToString();
@@ -868,8 +875,7 @@ namespace SIPSorcery.SIP
                 }
                 else
                 {
-                    if (contactHeader.ContactURI.Host.StartsWith(IPAddress.Any.ToString()) ||
-                        contactHeader.ContactURI.Host.StartsWith(IPAddress.IPv6Any.ToString()))
+                    if (IsPlaceholderHost(contactHeader.ContactURI.Host))
                     {
                         copy = copy ?? header.Copy();
                         Debug.Assert(copy.Contact.Count == 1);
@@ -884,8 +890,7 @@ namespace SIPSorcery.SIP
                 // carries no transport parameter and defaults to UDP for an agent that is only
                 // listening on TCP/TLS (#1794). An explicit transport parameter is always kept.
                 bool contactDeferredToTransport =
-                    (contactHeader.ContactURI.Host.StartsWith(IPAddress.Any.ToString()) ||
-                    contactHeader.ContactURI.Host.StartsWith(IPAddress.IPv6Any.ToString())) &&
+                    IsPlaceholderHost(contactHeader.ContactURI.Host) &&
                     !contactHeader.ContactURI.Parameters.Has("transport");
 
                 if (contactHeader.ContactURI.Scheme == SIPSchemesEnum.sip &&
@@ -913,18 +918,17 @@ namespace SIPSorcery.SIP
             {
                 while (!m_closed)
                 {
-                    while (m_inMessageQueue.Count > 0)
+                    // Reset before the queue is emptied, not after: a message that arrived in between would lose its
+                    // signal and wait for the next message or the timeout.
+                    m_inMessageArrived.Reset();
+
+                    while (m_inMessageQueue.TryDequeue(out var incomingMessage))
                     {
-                        m_inMessageQueue.TryDequeue(out var incomingMessage);
-                        if (incomingMessage != null)
-                        {
-                            SIPMessageReceived(incomingMessage.LocalSIPChannel, incomingMessage.LocalEndPoint, incomingMessage.RemoteEndPoint, incomingMessage.Buffer).Wait();
-                        }
+                        SIPMessageReceived(incomingMessage.LocalSIPChannel, incomingMessage.LocalEndPoint, incomingMessage.RemoteEndPoint, incomingMessage.Buffer).Wait();
                     }
 
                     if (!m_closed)
                     {
-                        m_inMessageArrived.Reset();
                         m_inMessageArrived.WaitOne(MAX_QUEUEWAIT_PERIOD);
                     }
                 }

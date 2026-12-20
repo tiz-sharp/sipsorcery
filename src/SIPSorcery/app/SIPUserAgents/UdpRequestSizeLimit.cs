@@ -209,12 +209,7 @@ namespace SIPSorcery.SIP.App
         /// How many bytes longer a host gets when the transport fills it in: none unless it's a placeholder, the
         /// same test the transport uses.
         /// </summary>
-        private static int GetPlaceholderGrowth(string host, int longestHost)
-        {
-            bool isPlaceholder = host != null &&
-                (host.StartsWith(IPAddress.Any.ToString()) || host.StartsWith(IPAddress.IPv6Any.ToString()));
-
-            return isPlaceholder ? Math.Max(0, longestHost - host.Length) : 0;
-        }
+        private static int GetPlaceholderGrowth(string host, int longestHost) =>
+            host != null && SIPTransport.IsPlaceholderHost(host) ? Math.Max(0, longestHost - host.Length) : 0;
     }
 }
