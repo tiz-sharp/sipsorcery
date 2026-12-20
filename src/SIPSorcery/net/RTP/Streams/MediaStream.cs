@@ -15,6 +15,7 @@
 //-----------------------------------------------------------------------------
 
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
@@ -108,6 +109,7 @@ namespace SIPSorcery.Net
         private long _sendsAfterClose = 0;               // Sends dropped since the stream closed.
         private long _lastClosedSendWarningTicks = 0;    // When the last of those was reported, 0 if none has been.
         private int _reportedUnsendableStatus = -1;      // The recvonly or inactive status a dropped send was last reported for, -1 if none.
+        private int _reportedUnknownPayloadType = -1;    // The last payload type without a format a packet was reported for, -1 if none.
         /// <summary>
         /// Used for keeping track of TWCC packets
         /// </summary>
@@ -740,20 +742,23 @@ namespace SIPSorcery.Net
             IsPlainRtpAgreed = false;
         }
 
-        private (bool, byte[]) UnprotectBuffer(byte[] buffer)
+        /// <summary>
+        /// Decrypts a received packet in place.
+        /// </summary>
+        /// <param name="length">The length of the decrypted packet, which is at the start of the buffer.</param>
+        private bool UnprotectBuffer(byte[] buffer, out int length)
         {
+            length = buffer.Length;
+
             if (SecureContext != null)
             {
                 var unprotectRtpPacket = SecureContext.UnprotectRtpPacket;
 
-                int res = 0;
-                int outBufLen = 0;
-
-                res = unprotectRtpPacket(buffer, buffer.Length, out outBufLen);
+                int res = unprotectRtpPacket(buffer, buffer.Length, out length);
 
                 if (res == 0)
                 {
-                    return (true, buffer.AsSpan(0, outBufLen).ToArray());
+                    return true;
                 }
                 else
                 {
@@ -761,26 +766,32 @@ namespace SIPSorcery.Net
                     logger.LogWarning("SRTP unprotect failed for {MediaType}, result {Result}.", MediaType, res);
                 }
             }
-            return (false, buffer);
+            return false;
         }
 
+        /// <summary>
+        /// Gets a received packet, decrypted if the stream is secure. The packet refers to <paramref name="buf"/>
+        /// rather than copying its payload.
+        /// </summary>
+        /// <param name="buf">The packet as received. Decrypted in place.</param>
+        /// <param name="header">The header parsed from <paramref name="buf"/> as received. The packet gets this same
+        /// header unless it does not describe the whole of the decrypted packet, when it is parsed again.</param>
         public bool EnsureBufferUnprotected(byte[] buf, RTPHeader header, out RTPPacket packet)
         {
-            if (RequiresSecureContext)
+            int length = buf.Length;
+
+            if (RequiresSecureContext && !UnprotectBuffer(buf, out length))
             {
-                var (succeeded, newBuffer) = UnprotectBuffer(buf);
-                if (!succeeded)
-                {
-                    packet = null;
-                    return false;
-                }
-                packet = new RTPPacket(newBuffer);
+                packet = null;
+                return false;
             }
-            else
+
+            if (RequiresSecureContext || header.Length + header.PayloadSize != length)
             {
-                packet = new RTPPacket(buf);
+                header = new RTPHeader(buf.AsSpan(0, length)) { ReceivedTime = header.ReceivedTime };
             }
-            packet.Header.ReceivedTime = header.ReceivedTime;
+
+            packet = new RTPPacket(header, new ArraySegment<byte>(buf, header.Length, header.PayloadSize));
             return true;
         }
 
@@ -926,27 +937,25 @@ namespace SIPSorcery.Net
             if (HasRtpChannel() && (checkDone || CheckIfCanSendRtpRaw()))
             {
                 ProtectRtpPacket protectRtpPacket = SecureContext?.ProtectRtpPacket;
-                int srtpProtectionLength = (protectRtpPacket != null) ? RTPSession.SRTP_MAX_PREFIX_LENGTH : 0;
-
                 ushort assignedSeqNum = seqNum ?? LocalTrack.GetNextSeqNum();
 
-                RTPPacket rtpPacket = new RTPPacket(CreateSendHeader(assignedSeqNum, timestamp, markerBit, payloadType), data, srtpProtectionLength);
+                RTPPacket rtpPacket = new RTPPacket(CreateSendHeader(assignedSeqNum, timestamp, markerBit, payloadType), data);
 
                 if (seqNum == null && FecEncoder != null && FecEncoder.IsActive)
                 {
-                    SendRtpRawWithFec(rtpPacket, data, protectRtpPacket, srtpProtectionLength);
+                    SendRtpRawWithFec(rtpPacket, data, protectRtpPacket);
                     return;
                 }
 
-                SendFinalizedRtpPacket(rtpPacket, protectRtpPacket, srtpProtectionLength);
+                SendFinalizedRtpPacket(rtpPacket, protectRtpPacket);
             }
         }
 
         /// <summary>
         /// Sends one RTP packet whose payload is a small payload header, such as a VP8 payload descriptor, followed by
-        /// a slice of an encoded frame. The packet is built directly in the buffer handed to the transport, so the
-        /// payload is copied exactly once, from the caller's frame into that buffer, and no other arrays are allocated
-        /// for it.
+        /// a slice of an encoded frame. The packet is built directly in the rented buffer handed to the transport, so
+        /// the payload is copied exactly once, from the caller's frame into that buffer, and nothing is allocated for a
+        /// packet without header extensions.
         /// </summary>
         /// <param name="payloadHeader">The bytes that start the RTP payload. Can be empty.</param>
         /// <param name="payloadData">The rest of the RTP payload. Only read during the call.</param>
@@ -974,24 +983,31 @@ namespace SIPSorcery.Net
             if (HasRtpChannel())
             {
                 ProtectRtpPacket protectRtpPacket = SecureContext?.ProtectRtpPacket;
-                int srtpProtectionLength = (protectRtpPacket != null) ? RTPSession.SRTP_MAX_PREFIX_LENGTH : 0;
-
                 ushort sequenceNumber = LocalTrack.GetNextSeqNum();
-                RTPHeader header = CreateSendHeader(sequenceNumber, timestamp, markerBit, payloadType);
 
-                int headerLength = header.Length;
+                // Telephony audio negotiates no header extensions, and then the header needs no object.
+                RTPHeader header = HasSendHeaderExtensions ? CreateSendHeader(sequenceNumber, timestamp, markerBit, payloadType) : null;
+
+                int headerLength = header?.Length ?? RTPHeader.MIN_HEADER_LEN;
                 int payloadLength = payloadHeader.Length + payloadData.Length;
 
-                // A new buffer for every packet. The socket sends it asynchronously, after this method has returned,
-                // so a buffer re-used for the next packet could be overwritten while it was still being sent.
-                byte[] rtpBuffer = new byte[headerLength + payloadLength + srtpProtectionLength];
-                header.WriteTo(rtpBuffer);
+                byte[] rtpBuffer = ArrayPool<byte>.Shared.Rent(headerLength + payloadLength + RTPSession.SRTP_MAX_PREFIX_LENGTH);
+                if (header != null)
+                {
+                    header.WriteTo(rtpBuffer);
+                }
+                else
+                {
+                    RTPHeader.WriteMinimal(rtpBuffer, markerBit, payloadType, sequenceNumber, timestamp, LocalTrack.Ssrc);
+                }
                 payloadHeader.CopyTo(rtpBuffer.AsSpan(headerLength));
                 payloadData.CopyTo(rtpBuffer.AsSpan(headerLength + payloadHeader.Length));
 
-                SendRtpBuffer(rtpBuffer, sequenceNumber, timestamp, (uint)payloadLength, protectRtpPacket, srtpProtectionLength);
+                SendRtpBuffer(rtpBuffer, headerLength + payloadLength, sequenceNumber, timestamp, (uint)payloadLength, protectRtpPacket);
             }
         }
+
+        private bool HasSendHeaderExtensions => _sendMidExtension != null || LocalTrack.HeaderExtensions?.Count > 0;
 
         /// <summary>
         /// Creates the header for a packet sent on this stream, including the header extensions negotiated for the
@@ -1107,45 +1123,53 @@ namespace SIPSorcery.Net
             return header;
         }
 
-        private void SendFinalizedRtpPacket(RTPPacket rtpPacket, ProtectRtpPacket protectRtpPacket, int srtpProtectionLength)
+        private void SendFinalizedRtpPacket(RTPPacket rtpPacket, ProtectRtpPacket protectRtpPacket)
         {
-            SendRtpBuffer(rtpPacket.GetBytes(), rtpPacket.Header.SequenceNumber, rtpPacket.Header.Timestamp, rtpPacket.GetPayloadLength(),
-                protectRtpPacket, srtpProtectionLength);
+            int length = rtpPacket.Length;
+            byte[] rtpBuffer = ArrayPool<byte>.Shared.Rent(length + RTPSession.SRTP_MAX_PREFIX_LENGTH);
+            rtpPacket.WriteTo(rtpBuffer);
+
+            SendRtpBuffer(rtpBuffer, length, rtpPacket.Header.SequenceNumber, rtpPacket.Header.Timestamp, rtpPacket.GetPayloadLength(), protectRtpPacket);
         }
 
         /// <summary>
         /// Applies SRTP protection, if any, to a serialised RTP packet, hands it to the transport and records the send.
         /// </summary>
-        /// <param name="rtpBuffer">The serialised packet followed by <paramref name="srtpProtectionLength"/> spare bytes.
-        /// Ownership passes to the transport, which may still be sending it after this returns.</param>
-        private void SendRtpBuffer(byte[] rtpBuffer, ushort sequenceNumber, uint timestamp, uint payloadLength, ProtectRtpPacket protectRtpPacket, int srtpProtectionLength)
+        /// <param name="rtpBuffer">A buffer rented from the shared array pool, with the serialised packet at its start
+        /// and at least <see cref="RTPSession.SRTP_MAX_PREFIX_LENGTH"/> spare bytes after it. It belongs to this method
+        /// from the call on: the transport may still be sending it after this returns.</param>
+        /// <param name="length">The length of the serialised packet.</param>
+        private void SendRtpBuffer(byte[] rtpBuffer, int length, ushort sequenceNumber, uint timestamp, uint payloadLength, ProtectRtpPacket protectRtpPacket)
         {
             if (protectRtpPacket != null)
             {
-                int rtperr = 0;
-                int outBufLen = 0;
-
-                rtperr = protectRtpPacket(rtpBuffer, rtpBuffer.Length - srtpProtectionLength, out outBufLen);
+                int rtperr = protectRtpPacket(rtpBuffer, length, out length);
 
                 if (rtperr != 0)
                 {
                     logger.LogError("SendRTPPacket protection failed, result {RtpError}.", rtperr);
                     FecMetrics.RecordTransportError();
+                    ArrayPool<byte>.Shared.Return(rtpBuffer);
                     return;
-                }
-                else
-                {
-                    // The protection overhead is only known now, and the transport sends whole arrays, so the packet is
-                    // copied into an array of the protected length.
-                    rtpBuffer = rtpBuffer.AsSpan(0, outBufLen).ToArray();
                 }
             }
 
-            _resendBuffer?.Add(sequenceNumber, rtpBuffer, payloadLength, ResendClock.Elapsed);
-
             try
             {
-                SendOnRtpChannel(rtpBuffer);
+                var resendBuffer = _resendBuffer;
+                if (resendBuffer == null && !IsUsingRelayEndPoint)
+                {
+                    rtpChannel.SendRented(DestinationEndPoint, rtpBuffer, length);
+                }
+                else
+                {
+                    // A packet that is kept to be sent again, or wrapped for a relay, needs an array of its own.
+                    byte[] packet = rtpBuffer.AsSpan(0, length).ToArray();
+                    ArrayPool<byte>.Shared.Return(rtpBuffer);
+                    resendBuffer?.Add(sequenceNumber, packet, payloadLength, ResendClock.Elapsed);
+                    SendOnRtpChannel(packet);
+                }
+
                 RtcpSession?.RecordRtpPacketSend(sequenceNumber, timestamp, payloadLength);
             }
             catch (Exception ex)
@@ -1238,7 +1262,7 @@ namespace SIPSorcery.Net
             OnNackReceived?.Invoke(nack.LostSequenceNumbers, (IReadOnlyList<ushort>)notKept ?? Array.Empty<ushort>());
         }
 
-        private void SendRtpRawWithFec(RTPPacket primaryPacket, ArraySegment<byte> data, ProtectRtpPacket protectRtpPacket, int srtpProtectionLength)
+        private void SendRtpRawWithFec(RTPPacket primaryPacket, ArraySegment<byte> data, ProtectRtpPacket protectRtpPacket)
         {
             // 1. Add canonical media packet to FEC encoder
             FecEncoder.AddMediaPacket(primaryPacket, () => LocalTrack.GetNextSeqNum(), out var repairPackets);
@@ -1249,8 +1273,7 @@ namespace SIPSorcery.Net
 
             RTPPacket redMediaPacket = new RTPPacket(
                 new RTPHeader(primaryPacket.Header.SequenceNumber, primaryPacket.Header.Timestamp, primaryPacket.Header.SyncSource),
-                new ArraySegment<byte>(redPayload),
-                srtpProtectionLength);
+                new ArraySegment<byte>(redPayload));
             redMediaPacket.Header.MarkerBit = primaryPacket.Header.MarkerBit;
             redMediaPacket.Header.PayloadType = FecEncoder.RedPayloadType;
 
@@ -1259,7 +1282,7 @@ namespace SIPSorcery.Net
             redMediaPacket.Header.ExtensionLength = primaryPacket.Header.ExtensionLength;
             redMediaPacket.Header.ExtensionPayload = primaryPacket.Header.ExtensionPayload;
 
-            SendFinalizedRtpPacket(redMediaPacket, protectRtpPacket, srtpProtectionLength);
+            SendFinalizedRtpPacket(redMediaPacket, protectRtpPacket);
             FecMetrics.RecordMediaPacket(redPayload.Length);
 
             // 3. Send any generated repair packets
@@ -1268,13 +1291,8 @@ namespace SIPSorcery.Net
                 foreach (var repairPkt in repairPackets)
                 {
                     FecMetrics.RecordRepairGenerated();
-
-                    RTPPacket wireRepairPacket = srtpProtectionLength > 0
-                        ? new RTPPacket(repairPkt.Header, new ArraySegment<byte>(repairPkt.GetPayloadBytes()), srtpProtectionLength)
-                        : repairPkt;
-
-                    SendFinalizedRtpPacket(wireRepairPacket, protectRtpPacket, srtpProtectionLength);
-                    FecMetrics.RecordRepairSent((int)wireRepairPacket.GetPayloadLength());
+                    SendFinalizedRtpPacket(repairPkt, protectRtpPacket);
+                    FecMetrics.RecordRepairSent((int)repairPkt.GetPayloadLength());
                 }
             }
         }
@@ -1597,6 +1615,8 @@ namespace SIPSorcery.Net
                     return;
                 }
 
+                // Events share the audio's sequence numbers, so leaving them out would show up as lost packets.
+                RtcpSession?.RecordRtpPacketReceived(rtpPacket, isEvent: true);
                 RaiseOnRtpEventByIndex(remoteEndPoint, new RTPEvent(rtpPacket.GetPayloadBytes()), rtpPacket.Header);
                 return;
             }
@@ -1617,7 +1637,7 @@ namespace SIPSorcery.Net
             {
                 if (FecDecoder == null || RemoteTrack.Ssrc == hdr.SyncSource)
                 {
-                    LogIfWrongSeqNumber($"{MediaType}", hdr, RemoteTrack);
+                    LogIfWrongSeqNumber(hdr, RemoteTrack);
                 }
                 ProcessHeaderExtensions(hdr, remoteEndPoint);
             }
@@ -1659,8 +1679,17 @@ namespace SIPSorcery.Net
             }
             if (!format.HasValue || format.Value.IsEmpty())
             {
-                logger.LogWarning("Received RTP packet with unknown payload type {PayloadType} for {MediaType} stream from {RemoteEndPoint}.",
-                    rtpPacket.Header.PayloadType, MediaType, remoteEndPoint);
+                // Still a sign of life: some gateways send nothing but comfort noise (payload type 13) that was never
+                // negotiated while the caller is silent, and the call must not time out then.
+                RtcpSession?.RecordRtpPacketReceived(rtpPacket);
+
+                // Reported once for each change of payload type, not for every packet.
+                if (_reportedUnknownPayloadType != rtpPacket.Header.PayloadType)
+                {
+                    _reportedUnknownPayloadType = rtpPacket.Header.PayloadType;
+                    logger.LogWarning("Received RTP packet with unknown payload type {PayloadType} for {MediaType} stream from {RemoteEndPoint}. Others like it are dropped without logging.",
+                        rtpPacket.Header.PayloadType, MediaType, remoteEndPoint);
+                }
                 return;
             }
             DispatchReceivedMediaPacket(remoteEndPoint, rtpPacket, format.Value);
@@ -1807,7 +1836,7 @@ namespace SIPSorcery.Net
                 {
                     if (RemoteTrack != null)
                     {
-                        LogIfWrongSeqNumber($"{MediaType}", bufferedPacket.Header, RemoteTrack);
+                        LogIfWrongSeqNumber(bufferedPacket.Header, RemoteTrack);
                         RemoteTrack.LastRemoteSeqNum = bufferedPacket.Header.SequenceNumber;
                     }
                     ProcessRtpPacket(remoteEndPoint, bufferedPacket, format);
@@ -1913,6 +1942,15 @@ namespace SIPSorcery.Net
                 return true;
             }
             return false;
+        }
+
+        private void LogIfWrongSeqNumber(RTPHeader header, MediaStreamTrack track)
+        {
+            // Checked here too so the name isn't formatted for every packet.
+            if (logger.IsEnabled(LogLevel.Trace))
+            {
+                LogIfWrongSeqNumber(MediaType.ToString(), header, track);
+            }
         }
 
         protected void LogIfWrongSeqNumber(string trackType, RTPHeader header, MediaStreamTrack track)
@@ -2196,14 +2234,19 @@ namespace SIPSorcery.Net
 
         public void ProcessHeaderExtensions(RTPHeader header, IPEndPoint remoteEndPoint)
         {
-            header.GetHeaderExtensions().ToList().ForEach(rtpHeaderExtensionData =>
+            if (header.ExtensionPayload == null)
+            {
+                return;
+            }
+
+            foreach (var rtpHeaderExtensionData in header.GetHeaderExtensions())
             {
                 if (RemoteTrack?.HeaderExtensions?.TryGetValue(rtpHeaderExtensionData.Id, out RTPHeaderExtension rtpHeaderExtension) == true)
                 {
                     var value = rtpHeaderExtension.Unmarshal(header, rtpHeaderExtensionData.Data);
                     OnRtpHeaderReceivedByIndex?.Invoke(Index, remoteEndPoint, MediaType, rtpHeaderExtension.Uri, value);
                 }
-            });
+            }
         }
 
         /// <summary>

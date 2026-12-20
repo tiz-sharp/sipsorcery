@@ -28,9 +28,13 @@ namespace SIPSorcery.Net
         private ArraySegment<byte> _payloadSegment;
         private int _srtpProtectionLength = 0;
 
+        /// <summary>
+        /// The payload in an array of its own. For a packet that refers to a larger buffer, as a received one does, the
+        /// array is created the first time this is read. <see cref="GetPayloadSegment"/> reads the payload where it is.
+        /// </summary>
         public byte[] Payload
         {
-            get { return _payload; }
+            get { return _payload ??= _payloadSegment.Array == null ? null : _payloadSegment.AsSpan().ToArray(); }
             set { _payload = value; }
         }
 
@@ -60,14 +64,13 @@ namespace SIPSorcery.Net
         }
 
         /// <summary>
-        /// Creates a packet to send from a header the caller has already built, so no random placeholder header is
-        /// created just to be replaced.
+        /// Creates a packet from a header the caller already has and a payload that is part of a larger buffer, which is
+        /// referred to rather than copied.
         /// </summary>
-        internal RTPPacket(RTPHeader header, ArraySegment<byte> payload, int srtpProtectionLength)
+        internal RTPPacket(RTPHeader header, ArraySegment<byte> payload)
         {
             Header = header;
             _payloadSegment = payload;
-            _srtpProtectionLength = srtpProtectionLength;
         }
 
         public uint GetPayloadLength()
@@ -77,8 +80,6 @@ namespace SIPSorcery.Net
 
         public byte[] GetPayloadBytes()
         {
-            Payload ??= _payloadSegment.ToArray();
-
             return Payload;
         }
 
@@ -107,11 +108,23 @@ namespace SIPSorcery.Net
 
         public byte[] GetBytes()
         {
-            int headerLength = Header.Length;
-            byte[] packet = new byte[headerLength + (_payload?.Length ?? _payloadSegment.Count) + _srtpProtectionLength];
+            byte[] packet = new byte[Length + _srtpProtectionLength];
+            WriteTo(packet);
+            return packet;
+        }
 
-            // Serialised straight into the packet rather than into an array of its own that is then copied.
-            Header.WriteTo(packet);
+        /// <summary>
+        /// The length of the serialised packet, without any space for SRTP protection.
+        /// </summary>
+        internal int Length => Header.Length + (int)GetPayloadLength();
+
+        /// <summary>
+        /// Serialises the packet into the start of <paramref name="destination"/>, which must be at least
+        /// <see cref="Length"/> bytes.
+        /// </summary>
+        internal void WriteTo(Span<byte> destination)
+        {
+            int headerLength = Header.WriteTo(destination);
 
             // Test _payload first to match how the packet length was sized above, and test the
             // segment on its backing array rather than against null. "_payloadSegment != null"
@@ -122,22 +135,16 @@ namespace SIPSorcery.Net
             // the segment branch for a payload backed packet on .NET Framework and throw.
             if (_payload != null)
             {
-                Array.Copy(_payload, 0, packet, headerLength, _payload.Length);
+                _payload.CopyTo(destination.Slice(headerLength));
             }
             else if (_payloadSegment.Array != null)
             {
-#if NETCOREAPP2_1_OR_GREATER && !NETFRAMEWORK
-                _payloadSegment.CopyTo(packet, headerLength);
-#else
-                Array.Copy(_payloadSegment.Array, _payloadSegment.Offset, packet, headerLength, _payloadSegment.Count);
-#endif
+                _payloadSegment.AsSpan().CopyTo(destination.Slice(headerLength));
             }
             else
             {
                 throw new ApplicationException("Either _payloadSegment or _payload should be defined");
             }
-
-            return packet;
         }
 
         private byte[] GetNullPayload(int numBytes)

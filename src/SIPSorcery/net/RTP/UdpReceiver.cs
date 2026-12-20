@@ -46,9 +46,12 @@ public class UdpReceiver
     /// An issue was reported with a real World WeBRTC implementation producing UDP packet sizes of 2144 byes #1045. Consequently
     /// updated from 2048 to 3000.
     /// </summary>
-    protected const int RECEIVE_BUFFER_SIZE = 3000;
+    protected internal const int RECEIVE_BUFFER_SIZE = 3000;
 
     protected static readonly ILogger logger = LogFactory.CreateLogger<UdpReceiver>();
+
+    private static readonly IPEndPoint s_anyIPv4 = new IPEndPoint(IPAddress.Any, 0);
+    private static readonly IPEndPoint s_anyIPv6 = new IPEndPoint(IPAddress.IPv6Any, 0);
 
     protected readonly Socket m_socket;
     protected byte[] m_recvBuffer;
@@ -63,6 +66,37 @@ public class UdpReceiver
     /// </summary>
     private readonly object m_receiveLock = new object();
     protected AddressFamily m_addressFamily;
+
+    private readonly AsyncCallback m_endReceiveFrom;
+
+#if NET6_0_OR_GREATER
+    /// <summary>
+    /// The receive operation, re-used for every datagram as there is only ever one receive in progress.
+    /// </summary>
+    private ReceiveOperation m_receiveOperation;
+#endif
+
+#if NET8_0_OR_GREATER
+    /// <summary>
+    /// The thread that receives for this receiver, null for the thread pool to do it.
+    /// </summary>
+    private readonly LinuxReceiveLoop m_receiveLoop;
+
+    /// <summary>
+    /// What the receive loop knows this receiver by. Only the loop uses it.
+    /// </summary>
+    internal long ReceiveLoopID { get; set; }
+
+    // The address of the datagram just received, and that of the last one with the end point it was turned into.
+    private SocketAddress m_receivedAddress;
+    private SocketAddress m_lastAddress;
+    private IPEndPoint m_lastRemoteEndPoint;
+#endif
+
+    /// <summary>
+    /// The end point that tells the socket which kind of address to report. The socket replaces it, never modifies it.
+    /// </summary>
+    private EndPoint AnyEndPoint => m_addressFamily == AddressFamily.InterNetwork ? s_anyIPv4 : s_anyIPv6;
 
     /// <summary>
     /// How many receives in a row have failed, not counting errors about a single datagram. Only the receive in
@@ -126,11 +160,31 @@ public class UdpReceiver
     public event Action<UdpReceiver, Exception, int> OnReceiveFailed;
 
     public UdpReceiver(Socket socket, int mtu = RECEIVE_BUFFER_SIZE)
+        : this(socket)
+    {
+        m_recvBuffer = new byte[mtu];
+    }
+
+#if NET8_0_OR_GREATER
+    /// <summary>
+    /// Creates a receiver with a thread to receive on, which has the buffer to do it. The socket must be a
+    /// non-blocking one.
+    /// </summary>
+    internal UdpReceiver(Socket socket, LinuxReceiveLoop receiveLoop)
+        : this(socket)
+    {
+        m_receiveLoop = receiveLoop;
+        m_receivedAddress = new SocketAddress(m_addressFamily);
+        m_lastAddress = new SocketAddress(m_addressFamily);
+    }
+#endif
+
+    private UdpReceiver(Socket socket)
     {
         m_socket = socket;
         m_localEndPoint = m_socket.LocalEndPoint as IPEndPoint;
-        m_recvBuffer = new byte[mtu];
         m_addressFamily = m_socket.LocalEndPoint.AddressFamily;
+        m_endReceiveFrom = EndReceiveFrom;
     }
 
     /// <summary>
@@ -171,8 +225,21 @@ public class UdpReceiver
 
         try
         {
-            EndPoint recvEndPoint = m_addressFamily == AddressFamily.InterNetwork ? new IPEndPoint(IPAddress.Any, 0) : new IPEndPoint(IPAddress.IPv6Any, 0);
-            BeginSocketReceive(ref recvEndPoint, EndReceiveFrom);
+#if NET8_0_OR_GREATER
+            if (m_receiveLoop != null)
+            {
+                m_receiveLoop.Add(m_socket, this);
+                if (m_isClosed)
+                {
+                    // Closed meanwhile, maybe before there was anything to remove.
+                    m_receiveLoop.Remove(this, null);
+                }
+                return;
+            }
+#endif
+
+            EndPoint recvEndPoint = AnyEndPoint;
+            BeginSocketReceive(ref recvEndPoint, m_endReceiveFrom);
         }
         catch (ObjectDisposedException)
         {
@@ -202,13 +269,20 @@ public class UdpReceiver
     /// Handler for end of the begin receive call.
     /// </summary>
     /// <param name="ar">Contains the results of the receive.</param>
+    /// <remarks>An override has to call this method to complete the receive, unless it also overrides
+    /// <see cref="BeginReceiveFrom"/> to start its own: the result isn't one the socket's EndReceiveFrom takes.</remarks>
     protected virtual void EndReceiveFrom(IAsyncResult ar)
     {
         int retryDelay = 0;
+        bool completedSynchronously = ar.CompletedSynchronously;
+
+        // Set once the next receive is in progress. It may complete on another thread at once, so from then on this
+        // call must not touch the receive.
+        bool isNextPosted = false;
 
         try
         {
-            EndPoint remoteEP = m_addressFamily == AddressFamily.InterNetwork ? new IPEndPoint(IPAddress.Any, 0) : new IPEndPoint(IPAddress.IPv6Any, 0);
+            EndPoint remoteEP = AnyEndPoint;
 
             // Always completed, even once the receiver is closed: an IAsyncResult that's never ended surfaces as an
             // UnobservedTaskException, see https://github.com/sipsorcery-org/sipsorcery/issues/1494.
@@ -216,11 +290,7 @@ public class UdpReceiver
 
             if (!m_isClosed)
             {
-                if (m_receiveFailures > 0)
-                {
-                    logger.LogInformation("UdpReceiver on {LocalEndPoint} received after {ReceiveFailures} failed receives in a row.", m_localEndPoint, m_receiveFailures);
-                    m_receiveFailures = 0;
-                }
+                ResetReceiveFailures();
 
                 if (bytesRead > 0)
                 {
@@ -232,12 +302,32 @@ public class UdpReceiver
                     //    localEndPoint = new IPEndPoint(packetInfo.Address, localEndPoint.Port);
                     //}
 
-                    byte[] packetBuffer = new byte[bytesRead];
-                    // TODO: When .NET Framework support is dropped switch to using a slice instead of a copy.
-                    Buffer.BlockCopy(m_recvBuffer, 0, packetBuffer, 0, bytesRead);
-                    DeliverPacket(remoteEP as IPEndPoint, packetBuffer);
+                    DeliverPacket(remoteEP as IPEndPoint, bytesRead);
                 }
             }
+
+#if NET6_0_OR_GREATER
+            if (ReferenceEquals(ar, m_receiveOperation))
+            {
+                // A receive reads a datagram that is already waiting straight away. Starting the next one here works
+                // through those in this loop, with neither a separate call to ask the socket whether there are any nor
+                // a level of stack for each.
+                while (!m_isClosed && !isNextPosted)
+                {
+                    isNextPosted = m_receiveOperation.Start(m_socket);
+
+                    if (!isNextPosted)
+                    {
+                        bytesRead = m_receiveOperation.End(out remoteEP);
+                        if (bytesRead > 0)
+                        {
+                            DeliverPacket(remoteEP as IPEndPoint, bytesRead);
+                        }
+                    }
+                }
+                return;
+            }
+#endif
 
             // If there is still data available it should be read now. This is more efficient than calling
             // BeginReceiveFrom which will incur the overhead of creating the callback and then immediately firing it.
@@ -248,15 +338,12 @@ public class UdpReceiver
             {
                 while (!m_isClosed && m_socket.Available > 0)
                 {
-                    remoteEP = m_addressFamily == AddressFamily.InterNetwork ? new IPEndPoint(IPAddress.Any, 0) : new IPEndPoint(IPAddress.IPv6Any, 0);
+                    remoteEP = AnyEndPoint;
                     int bytesReadSync = m_socket.ReceiveFrom(m_recvBuffer, 0, m_recvBuffer.Length, SocketFlags.None, ref remoteEP);
 
                     if (bytesReadSync > 0)
                     {
-                        byte[] packetBufferSync = new byte[bytesReadSync];
-                        // TODO: When .NET Framework support is dropped switch to using a slice instead of a copy.
-                        Buffer.BlockCopy(m_recvBuffer, 0, packetBufferSync, 0, bytesReadSync);
-                        DeliverPacket(remoteEP as IPEndPoint, packetBufferSync);
+                        DeliverPacket(remoteEP as IPEndPoint, bytesReadSync);
                     }
                     else
                     {
@@ -282,7 +369,70 @@ public class UdpReceiver
         {
             // Hand the receive straight on rather than clearing the flag and calling BeginReceiveFrom: between
             // the two a sender's BeginReceiveFrom would see no receive running and post a second one.
-            ContinueReceive(retryDelay, ar.CompletedSynchronously);
+            if (!isNextPosted)
+            {
+                ContinueReceive(retryDelay, completedSynchronously);
+            }
+        }
+    }
+
+#if NET8_0_OR_GREATER
+    /// <summary>
+    /// Receives the datagram that is waiting. Called only by the receive loop.
+    /// </summary>
+    internal void ReceiveWaiting(byte[] buffer)
+    {
+        try
+        {
+            int bytesRead = m_socket.ReceiveFrom(buffer, SocketFlags.None, m_receivedAddress);
+            ResetReceiveFailures();
+
+            if (m_lastRemoteEndPoint == null || !m_receivedAddress.Equals(m_lastAddress))
+            {
+                m_lastRemoteEndPoint = (IPEndPoint)AnyEndPoint.Create(m_receivedAddress);
+                (m_lastAddress, m_receivedAddress) = (m_receivedAddress, m_lastAddress);
+            }
+
+            if (bytesRead > 0 && !m_isClosed)
+            {
+                DeliverPacket(m_lastRemoteEndPoint, buffer.AsSpan(0, bytesRead));
+            }
+        }
+        catch (Exception) when (m_isClosed)
+        {
+            // Closing the receiver closes the socket under the receive in progress, which then fails.
+        }
+        catch (SocketException sockExcp) when (sockExcp.SocketErrorCode == SocketError.WouldBlock)
+        {
+            // The kernel found the datagram damaged and dropped it after it had said there was one.
+        }
+        catch (ObjectDisposedException)
+        {
+            // The socket was closed without closing the receiver.
+            m_receiveLoop.Remove(this, null);
+            m_isRunningReceive = false;
+        }
+        catch (Exception excp)
+        {
+            int retryDelay = HandleReceiveException(excp);
+            if (retryDelay > 0)
+            {
+                m_receiveLoop.Remove(this, m_socket);
+                ContinueReceive(retryDelay, false);
+            }
+        }
+    }
+#endif
+
+    /// <summary>
+    /// Ends a run of failed receives, if there is one, as a receive has succeeded.
+    /// </summary>
+    private void ResetReceiveFailures()
+    {
+        if (m_receiveFailures > 0)
+        {
+            logger.LogInformation("UdpReceiver on {LocalEndPoint} received after {ReceiveFailures} failed receives in a row.", m_localEndPoint, m_receiveFailures);
+            m_receiveFailures = 0;
         }
     }
 
@@ -291,7 +441,16 @@ public class UdpReceiver
     /// </summary>
     internal virtual IAsyncResult BeginSocketReceive(ref EndPoint remoteEP, AsyncCallback callback)
     {
+#if NET6_0_OR_GREATER
+        m_receiveOperation ??= new ReceiveOperation(m_recvBuffer, remoteEP, callback);
+        if (!m_receiveOperation.Start(m_socket))
+        {
+            callback(m_receiveOperation);
+        }
+        return m_receiveOperation;
+#else
         return m_socket.BeginReceiveFrom(m_recvBuffer, 0, m_recvBuffer.Length, SocketFlags.None, ref remoteEP, callback, null);
+#endif
     }
 
     /// <summary>
@@ -299,8 +458,67 @@ public class UdpReceiver
     /// </summary>
     internal virtual int EndSocketReceive(IAsyncResult ar, ref EndPoint remoteEP)
     {
+#if NET6_0_OR_GREATER
+        return ((ReceiveOperation)ar).End(out remoteEP);
+#else
         return m_socket.EndReceiveFrom(ar, ref remoteEP);
+#endif
     }
+
+#if NET6_0_OR_GREATER
+    /// <summary>
+    /// A receive that can be started again once it has completed. The socket's own BeginReceiveFrom creates a task, a
+    /// continuation, an end point and the objects that tie them together for every datagram. This creates nothing for a
+    /// datagram from the same end point as the last: that end point is passed on again, so it must not be modified.
+    /// </summary>
+    private sealed class ReceiveOperation : SocketAsyncEventArgs, IAsyncResult
+    {
+        private readonly AsyncCallback _callback;
+
+        public ReceiveOperation(byte[] buffer, EndPoint anyEndPoint, AsyncCallback callback)
+        {
+            _callback = callback;
+            RemoteEndPoint = anyEndPoint;
+            SetBuffer(buffer, 0, buffer.Length);
+        }
+
+        /// <summary>
+        /// Starts the receive.
+        /// </summary>
+        /// <returns>True if it's in progress, and the callback will be called. False if it has already completed, and
+        /// the callback won't be.</returns>
+        public bool Start(Socket socket)
+        {
+            CompletedSynchronously = false;
+            bool isPending = socket.ReceiveFromAsync(this);
+            if (!isPending)
+            {
+                CompletedSynchronously = true;
+            }
+            return isPending;
+        }
+
+        /// <summary>
+        /// Gets the result of a completed receive, throwing if it failed.
+        /// </summary>
+        public int End(out EndPoint remoteEndPoint)
+        {
+            if (SocketError != SocketError.Success)
+            {
+                throw new SocketException((int)SocketError);
+            }
+            remoteEndPoint = RemoteEndPoint;
+            return BytesTransferred;
+        }
+
+        protected override void OnCompleted(SocketAsyncEventArgs e) => _callback(this);
+
+        public bool CompletedSynchronously { get; private set; }
+        public bool IsCompleted => true; // Only ever seen by the callback.
+        public object AsyncState => null;
+        public WaitHandle AsyncWaitHandle => throw new NotSupportedException();
+    }
+#endif
 
     /// <summary>
     /// Starts the next receive once the last one has completed. Called only while holding the receive, that is
@@ -388,13 +606,16 @@ public class UdpReceiver
     }
 
     /// <summary>
-    /// Hands a received packet to <see cref="CallOnPacketReceivedCallback"/>.
+    /// Hands a packet just received to <see cref="CallOnPacketReceivedCallback"/>, in an array of its own: the
+    /// receive buffer is about to be used for the next one.
     /// </summary>
-    private void DeliverPacket(IPEndPoint remoteEndPoint, byte[] packet)
+    private void DeliverPacket(IPEndPoint remoteEndPoint, int length) => DeliverPacket(remoteEndPoint, m_recvBuffer.AsSpan(0, length));
+
+    private void DeliverPacket(IPEndPoint remoteEndPoint, ReadOnlySpan<byte> datagram)
     {
         try
         {
-            CallOnPacketReceivedCallback(m_localEndPoint.Port, remoteEndPoint, packet);
+            CallOnPacketReceivedCallback(m_localEndPoint.Port, remoteEndPoint, datagram.ToArray());
         }
         catch (Exception excp)
         {
@@ -417,6 +638,13 @@ public class UdpReceiver
         {
             m_isClosed = true;
             m_socket?.Close();
+#if NET6_0_OR_GREATER
+            // With a receive in progress this takes effect once that completes, which closing the socket makes it do.
+            m_receiveOperation?.Dispose();
+#endif
+#if NET8_0_OR_GREATER
+            m_receiveLoop?.Remove(this, null);
+#endif
 
             OnClosed?.Invoke(reason);
         }

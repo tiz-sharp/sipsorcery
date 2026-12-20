@@ -28,6 +28,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Net;
 using System.Threading;
@@ -106,6 +107,15 @@ namespace SIPSorcery.Net
         /// Timestamp that the last RTP or RTCP packet for was received at.
         /// </summary>
         public DateTime LastActivityAt { get; private set; } = DateTime.MinValue;
+
+        // When the session started or, later, last received something. Monotonic, unlike the times above: a correction
+        // of the system clock must not make every call in progress look as if it had gone quiet.
+        private long m_quietSince;
+
+        /// <summary>
+        /// How long it's been since anything was received or, if nothing has been, since the session started.
+        /// </summary>
+        internal TimeSpan QuietFor => TimeSpan.FromSeconds((Stopwatch.GetTimestamp() - m_quietSince) / (double)Stopwatch.Frequency);
 
         /// <summary>
         /// How long the session can go without receiving an RTP or RTCP packet before it times out
@@ -264,6 +274,7 @@ namespace SIPSorcery.Net
                 logger.LogDebug("Starting RTCP session for {CNameOrSsrc}.", !string.IsNullOrWhiteSpace(Cname) ? Cname : Ssrc.ToString());
 
                 StartedAt = DateTime.Now;
+                m_quietSince = Stopwatch.GetTimestamp();
 
                 // Schedule an immediate sender report.
                 var interval = GetNextRtcpInterval(RTCP_MINIMUM_REPORT_PERIOD_MILLISECONDS);
@@ -291,7 +302,15 @@ namespace SIPSorcery.Net
         /// </summary>
         public void RecordRtpPacketReceived(RTPPacket rtpPacket)
         {
-            RecordRtpPacketReceived(rtpPacket, DateTime.Now);
+            RecordRtpPacketReceived(rtpPacket, isEvent: false);
+        }
+
+        /// <param name="isEvent">Whether it's a telephone event packet. All those of an event have the timestamp at which
+        /// it started, so their arrival times say nothing about jitter.</param>
+        internal void RecordRtpPacketReceived(RTPPacket rtpPacket, bool isEvent)
+        {
+            var receivedTime = rtpPacket.Header.ReceivedTime;
+            RecordRtpPacketReceived(rtpPacket, receivedTime != default ? receivedTime : DateTime.Now, isEvent);
         }
 
         /// <summary>
@@ -317,10 +336,9 @@ namespace SIPSorcery.Net
         /// Records an RTP packet received at a specific time. Split out so the arrival time can
         /// be controlled by tests.
         /// </summary>
-        internal void RecordRtpPacketReceived(RTPPacket rtpPacket, DateTime arrivalTime)
+        internal void RecordRtpPacketReceived(RTPPacket rtpPacket, DateTime arrivalTime, bool isEvent = false)
         {
-            LastActivityAt = DateTime.Now;
-            IsTimedOut = false;
+            RecordActivity(arrivalTime);
             PacketsReceivedCount++;
             OctetsReceivedCount += rtpPacket.GetPayloadLength();
 
@@ -357,7 +375,25 @@ namespace SIPSorcery.Net
             }
 
             var arrivalTimestamp = clockRate == 0 ? DateTimeToNtpTimestamp32(arrivalTime) : SecondsToRtpUnits((arrivalTime - CreatedAt).TotalSeconds, clockRate);
-            receptionReport.RtpPacketReceived(rtpPacket.Header.SequenceNumber, rtpPacket.Header.Timestamp, arrivalTimestamp);
+            receptionReport.RtpPacketReceived(rtpPacket.Header.SequenceNumber, rtpPacket.Header.Timestamp, arrivalTimestamp, measureJitter: !isEvent);
+        }
+
+        /// <summary>
+        /// Records that something was received from the remote party, which keeps the session from timing out.
+        /// </summary>
+        private void RecordActivity(DateTime receivedAt)
+        {
+            LastActivityAt = receivedAt;
+            RestartNoActivityTimeout();
+        }
+
+        /// <summary>
+        /// Starts counting the quiet time again, for example once the call is no longer on hold.
+        /// </summary>
+        internal void RestartNoActivityTimeout()
+        {
+            m_quietSince = Stopwatch.GetTimestamp();
+            IsTimedOut = false;
         }
 
         /// <summary>
@@ -512,8 +548,7 @@ namespace SIPSorcery.Net
                     Start();
                 }
 
-                LastActivityAt = DateTime.Now;
-                IsTimedOut = false;
+                RecordActivity(DateTime.Now);
 
                 if (rtcpCompoundPacket != null)
                 {
@@ -554,17 +589,15 @@ namespace SIPSorcery.Net
         /// <see cref="NoActivityTimeoutMilliseconds"/>: since the last RTP or RTCP packet or, if
         /// there hasn't been one, since the session started.
         /// </summary>
-        /// <param name="now">The time to check at.</param>
-        internal void CheckNoActivityTimeout(DateTime now)
+        /// <param name="quietFor">How long nothing has been received for, <see cref="QuietFor"/>.</param>
+        internal void CheckNoActivityTimeout(TimeSpan quietFor)
         {
             if (NoActivityTimeoutMilliseconds <= 0 || IsTimedOut)
             {
                 return;
             }
 
-            var quietSince = LastActivityAt != DateTime.MinValue ? LastActivityAt : StartedAt;
-
-            if (now.Subtract(quietSince).TotalMilliseconds > NoActivityTimeoutMilliseconds)
+            if (quietFor.TotalMilliseconds > NoActivityTimeoutMilliseconds)
             {
                 logger.LogWarning("RTCP session for local ssrc {Ssrc} has not had any activity for over {NoActivityTimeoutSeconds} seconds.", Ssrc, NoActivityTimeoutMilliseconds / 1000);
                 IsTimedOut = true;
@@ -585,7 +618,7 @@ namespace SIPSorcery.Net
                 {
                     lock (m_rtcpReportTimer)
                     {
-                        CheckNoActivityTimeout(DateTime.Now);
+                        CheckNoActivityTimeout(QuietFor);
 
                         //logger.LogDebug("SendRtcpSenderReport ssrc {Ssrc}, last seqnum {LastSeqNum}, pkts {PacketsSentCount}, bytes {OctetsSentCount}", Ssrc, LastSeqNum, PacketsSentCount, OctetsSentCount);
 

@@ -57,6 +57,19 @@ namespace SIPSorcery.Net
         public event Action<EncodedAudioFrame> OnAudioFrameReceived;
 
         /// <summary>
+        /// Gets the handlers of the owning RTP session's own audio frame event, null if it has none. The session does
+        /// not subscribe to <see cref="OnAudioFrameReceived"/>, as then a frame would be created for every packet
+        /// whether or not anyone uses it.
+        /// </summary>
+        internal Func<Action<EncodedAudioFrame>> GetSessionFrameHandler { get; set; }
+
+        /// <summary>
+        /// The audio format of the last frame received, with the SDP format it was made from. Making one parses the
+        /// SDP attribute, which is not worth repeating for every packet.
+        /// </summary>
+        private (SDPAudioVideoMediaFormat Sdp, AudioFormat Audio)? _receivedFormat;
+
+        /// <summary>
         /// Indicates whether this session is using audio.
         /// </summary>
         public bool HasAudio
@@ -195,15 +208,11 @@ namespace SIPSorcery.Net
                         // from silence suppression. For video the marker bit DOES get set to 1 for the last packet
                         // in a frame.
                         int markerBit = 0;
-#if NETCOREAPP2_1_OR_GREATER && !NETFRAMEWORK
-                        var memorySegment = bufferSegment.Slice(offset, payloadLength);
-#else
-                        // The offset is relative to the start of the segment, as it is for Slice above.
-                        var memorySegment = new ArraySegment<byte>(bufferSegment.Array!, bufferSegment.Offset + offset, payloadLength);
-#endif
+
                         // Send this packet at the current LocalTrack.Timestamp, or for an explicit timestamp at the
                         // frame's timestamp plus the portion already sent.
-                        SendRtpRaw(memorySegment, rtpTimestamp.HasValue ? rtpTimestamp.Value + totalIncrement : LocalTrack.Timestamp, markerBit, payloadTypeID, true);
+                        SendRtpRaw(ReadOnlySpan<byte>.Empty, bufferSegment.AsSpan(offset, payloadLength),
+                            rtpTimestamp.HasValue ? rtpTimestamp.Value + totalIncrement : LocalTrack.Timestamp, markerBit, payloadTypeID);
 
                         // After sending, increment the timestamp by this packet's portion.
                         // This ensures the timestamp increments for the next packet, including the first one.
@@ -273,6 +282,22 @@ namespace SIPSorcery.Net
                 try
                 {
                     rtpEventInProgress = true;
+
+                    // All the packets of an event have the timestamp at which it started (RFC 4733 section 2.5.1.2),
+                    // also if the track's moves on meanwhile. It is how the remote party knows it is still the same one.
+                    uint timestamp = LocalTrack.Timestamp;
+
+                    void SendPackets(int count, bool isStart)
+                    {
+                        byte[] buffer = rtpEvent.GetEventPayload();
+
+                        for (int i = 0; i < count; i++)
+                        {
+                            // Set marker bit for the first packet in the event.
+                            SendRtpRaw(buffer, timestamp, isStart && i == 0 ? 1 : 0, rtpEvent.PayloadTypeID, true);
+                        }
+                    }
+
                     // The RTP timestamp step corresponding to the sampling period. This can change depending
                     // on the codec being used. For example using PCMU with a sampling frequency of 8000Hz and a sample period of 50ms
                     // the timestamp step is 400 (8000 / (1000 / 50)). For a sample period of 20ms it's 160 (8000 / (1000 / 20)).
@@ -283,48 +308,45 @@ namespace SIPSorcery.Net
                     // The DTMF tone is generally multiple RTP events. Each event has a duration of the RTP timestamp step.
                     rtpEvent.Duration = rtpTimestampStep;
 
-                    // Send the start of event packets.
-                    for (int i = 0; i < RTPEvent.DUPLICATE_COUNT && !cancellationToken.IsCancellationRequested; i++)
+                    cancellationToken.ThrowIfCancellationRequested();
+                    SendPackets(RTPEvent.DUPLICATE_COUNT, isStart: true);
+
+                    try
                     {
-                        byte[] buffer = rtpEvent.GetEventPayload();
+                        await Task.Delay(samplePeriod, cancellationToken).ConfigureAwait(false);
 
-                        int markerBit = (i == 0) ? 1 : 0;  // Set marker bit for the first packet in the event.
-
-                        SendRtpRaw(buffer, LocalTrack.Timestamp, markerBit, rtpEvent.PayloadTypeID, true);
-                    }
-
-                    await Task.Delay(samplePeriod, cancellationToken).ConfigureAwait(false);
-
-                    if (!rtpEvent.EndOfEvent)
-                    {
-                        // Send the progressive event packets 
-                        while ((rtpEvent.Duration + rtpTimestampStep) < rtpEvent.TotalDuration && !cancellationToken.IsCancellationRequested)
+                        if (!rtpEvent.EndOfEvent)
                         {
-                            rtpEvent.Duration += rtpTimestampStep;
-                            byte[] buffer = rtpEvent.GetEventPayload();
+                            // Send the progressive event packets 
+                            while ((rtpEvent.Duration + rtpTimestampStep) < rtpEvent.TotalDuration)
+                            {
+                                rtpEvent.Duration += rtpTimestampStep;
+                                SendPackets(1, isStart: false);
 
-                            SendRtpRaw(buffer, LocalTrack.Timestamp, 0, rtpEvent.PayloadTypeID, true);
+                                await Task.Delay(samplePeriod, cancellationToken).ConfigureAwait(false);
+                            }
 
-                            await Task.Delay(samplePeriod, cancellationToken).ConfigureAwait(false);
+                            rtpEvent.Duration = rtpEvent.TotalDuration;
                         }
-
-                        // Send the end of event packets.
-                        for (int j = 0; j < RTPEvent.DUPLICATE_COUNT && !cancellationToken.IsCancellationRequested; j++)
+                    }
+                    finally
+                    {
+                        // Send the end of event packets, also for an event cut short: without them the remote party
+                        // would take it as a key still pressed.
+                        if (!rtpEvent.EndOfEvent)
                         {
                             rtpEvent.EndOfEvent = true;
-                            rtpEvent.Duration = rtpEvent.TotalDuration;
-                            byte[] buffer = rtpEvent.GetEventPayload();
-
-                            SendRtpRaw(buffer, LocalTrack.Timestamp, 0, rtpEvent.PayloadTypeID, true);
+                            SendPackets(RTPEvent.DUPLICATE_COUNT, isStart: false);
                         }
+
+                        LocalTrack.Timestamp += rtpEvent.Duration;
                     }
-                    LocalTrack.Timestamp += rtpEvent.TotalDuration;
                 }
                 catch (SocketException sockExcp)
                 {
                     logger.LogError(sockExcp, "SocketException SendDtmfEvent. {ErrorMessage}", sockExcp.Message);
                 }
-                catch (TaskCanceledException)
+                catch (OperationCanceledException)
                 {
                     logger.LogWarning("SendDtmfEvent was cancelled by caller.");
                 }
@@ -376,17 +398,25 @@ namespace SIPSorcery.Net
         {
             //logger.LogDebug("AudioStream ProcessRtpPacket from {ep}, ssrc {ssrc}, seqnum {seqnum}.", remoteEndPoint, rtpPacket.Header.SyncSource, rtpPacket.Header.SequenceNumber);
 
-            var audioFormat = format.ToAudioFormat();
+            var streamHandler = OnAudioFrameReceived;
+            var sessionHandler = GetSessionFrameHandler?.Invoke();
 
-            if (!audioFormat.IsEmpty())
+            if (streamHandler != null || sessionHandler != null)
             {
-                uint durationMilliseconds = _rtpPreviousTimestampSet switch
-                {
-                    true => RtpTimestampExtensions.ToDurationMillisecondsInt(rtpPacket.Header.GetTimestampDelta(_rtpPreviousTimestamp), audioFormat.RtpClockRate),
-                    false => DEFAULT_AUDIO_SAMPLE_DURATION_MILLISECONDS
-                };
+                var audioFormat = GetAudioFormat(format);
 
-                OnAudioFrameReceived?.Invoke(new EncodedAudioFrame(Index, format.ToAudioFormat(), durationMilliseconds, rtpPacket.Payload));
+                if (!audioFormat.IsEmpty())
+                {
+                    uint durationMilliseconds = _rtpPreviousTimestampSet switch
+                    {
+                        true => RtpTimestampExtensions.ToDurationMillisecondsInt(rtpPacket.Header.GetTimestampDelta(_rtpPreviousTimestamp), audioFormat.RtpClockRate),
+                        false => DEFAULT_AUDIO_SAMPLE_DURATION_MILLISECONDS
+                    };
+
+                    var frame = new EncodedAudioFrame(Index, audioFormat, durationMilliseconds, rtpPacket.Payload);
+                    sessionHandler?.Invoke(frame);
+                    streamHandler?.Invoke(frame);
+                }
             }
 
             RaiseOnRtpPacketReceivedByIndex(remoteEndPoint, rtpPacket);
@@ -397,6 +427,18 @@ namespace SIPSorcery.Net
             {
                 _rtpPreviousTimestampSet = true;
             }
+        }
+
+        private AudioFormat GetAudioFormat(SDPAudioVideoMediaFormat format)
+        {
+            if (_receivedFormat is not { } received || received.Sdp.ID != format.ID ||
+                received.Sdp.Rtpmap != format.Rtpmap || received.Sdp.Fmtp != format.Fmtp)
+            {
+                received = (format, format.ToAudioFormat());
+                _receivedFormat = received;
+            }
+
+            return received.Audio;
         }
     }
 }

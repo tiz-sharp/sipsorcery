@@ -18,9 +18,11 @@
 //-----------------------------------------------------------------------------
 
 using System;
+using System.Buffers;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
+using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using SIPSorcery.Sys;
 
@@ -46,6 +48,32 @@ public class RTPChannel : IDisposable
     private bool m_rtpReceiverStarted = false;
     private bool m_controlReceiverStarted = false;
     private bool m_isClosed;
+    private readonly IPEndPointMap<IPEndPoint> m_mapToIPv6 = IPEndPointMap.ToIPv6();
+
+#if NET8_0_OR_GREATER
+    // One for each socket, as each sends to an end point of its own.
+    private readonly IPEndPointMap<SocketAddress> m_rtpSocketAddress = IPEndPointMap.ToSocketAddress();
+    private readonly IPEndPointMap<SocketAddress> m_controlSocketAddress = IPEndPointMap.ToSocketAddress();
+
+    /// <summary>
+    /// The thread that receives on both sockets, null for the thread pool to do it.
+    /// </summary>
+    private readonly LinuxReceiveLoop m_receiveLoop = LinuxReceiveLoop.Next(ReceiveThreads);
+#endif
+
+    /// <summary>
+    /// How many threads to receive on for all the channels created from now on. With the default of zero the thread
+    /// pool does it. Threads of their own take much less CPU time and don't have to wait when the rest of the
+    /// application keeps the pool busy, but the handlers of the packets received must not block: each thread serves
+    /// many channels. One thread is enough for over a thousand calls. Only used on Linux with .NET 8 or later.
+    /// </summary>
+    public static int ReceiveThreads { get; set; }
+
+    /// <summary>
+    /// Whether this is a channel with no <see cref="Send"/> of its own. A derived class may keep the arrays it is
+    /// asked to send, so it never gets a rented one.
+    /// </summary>
+    private bool CanSendRented => GetType() == typeof(RTPChannel);
 
     public Socket RtpSocket { get; private set; }
 
@@ -171,6 +199,14 @@ public class RTPChannel : IDisposable
         RTPPort = RTPLocalEndPoint.Port;
         ControlLocalEndPoint = (m_controlSocket != null) ? m_controlSocket.LocalEndPoint as IPEndPoint : null;
         ControlPort = (m_controlSocket != null) ? ControlLocalEndPoint.Port : 0;
+
+#if NET8_0_OR_GREATER
+        if (m_receiveLoop != null)
+        {
+            RtpSocket.Blocking = false;
+            m_controlSocket?.Blocking = false;
+        }
+#endif
     }
 
     /// <summary>
@@ -193,7 +229,7 @@ public class RTPChannel : IDisposable
 
             logger.LogDebug("RTPChannel for {LocalEndPoint} started.", RtpSocket.LocalEndPoint);
 
-            m_rtpReceiver = new UdpReceiver(RtpSocket);
+            m_rtpReceiver = CreateReceiver(RtpSocket);
             m_rtpReceiver.OnPacketReceived += OnRTPPacketReceived;
             m_rtpReceiver.OnClosed += Close;
             m_rtpReceiver.BeginReceiveFrom();
@@ -209,11 +245,22 @@ public class RTPChannel : IDisposable
         {
             m_controlReceiverStarted = true;
 
-            m_controlReceiver = new UdpReceiver(m_controlSocket);
+            m_controlReceiver = CreateReceiver(m_controlSocket);
             m_controlReceiver.OnPacketReceived += OnControlPacketReceived;
             m_controlReceiver.OnClosed += Close;
             m_controlReceiver.BeginReceiveFrom();
         }
+    }
+
+    private UdpReceiver CreateReceiver(Socket socket)
+    {
+#if NET8_0_OR_GREATER
+        if (m_receiveLoop != null)
+        {
+            return new UdpReceiver(socket, m_receiveLoop);
+        }
+#endif
+        return new UdpReceiver(socket);
     }
 
     /// <summary>
@@ -269,6 +316,41 @@ public class RTPChannel : IDisposable
     /// whether the remote party received the packet or not.</returns>
     public virtual SocketError Send(RTPChannelSocketsEnum sendOn, IPEndPoint dstEndPoint, byte[] buffer)
     {
+        return SendDatagram(sendOn, dstEndPoint, buffer, buffer?.Length ?? 0, false, out _);
+    }
+
+    /// <summary>
+    /// Sends the start of an array rented from the shared <see cref="ArrayPool{T}"/> on the RTP socket. The array belongs
+    /// to this method from the call on: it goes back to the pool once the socket is done with it.
+    /// </summary>
+    /// <param name="dstEndPoint">The destination end point to send to.</param>
+    /// <param name="rented">The rented array, with the data to send at its start.</param>
+    /// <param name="length">The number of bytes to send.</param>
+    /// <returns>As for <see cref="Send"/>.</returns>
+    internal SocketError SendRented(IPEndPoint dstEndPoint, byte[] rented, int length)
+    {
+        if (!CanSendRented)
+        {
+            byte[] buffer = rented.AsSpan(0, length).ToArray();
+            ArrayPool<byte>.Shared.Return(rented);
+            return Send(RTPChannelSocketsEnum.RTP, dstEndPoint, buffer);
+        }
+
+        var result = SendDatagram(RTPChannelSocketsEnum.RTP, dstEndPoint, rented, length, true, out bool isPending);
+        if (!isPending)
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+        }
+
+        return result;
+    }
+
+    /// <param name="returnToPool">Whether to return the buffer to the pool when a send that is still pending ends.</param>
+    /// <param name="isPending">Set to true if the socket still needs the buffer after this method returns.</param>
+    private SocketError SendDatagram(RTPChannelSocketsEnum sendOn, IPEndPoint dstEndPoint, byte[] buffer, int length, bool returnToPool, out bool isPending)
+    {
+        isPending = false;
+
         if (m_isClosed)
         {
             return SocketError.Disconnecting;
@@ -277,7 +359,7 @@ public class RTPChannel : IDisposable
         {
             throw new ArgumentException("dstEndPoint", "An empty destination was specified to Send in RTPChannel.");
         }
-        else if (buffer == null || buffer.Length == 0)
+        else if (buffer == null || length == 0)
         {
             throw new ArgumentException("buffer", "The buffer must be set and non empty for Send in RTPChannel.");
         }
@@ -314,7 +396,7 @@ public class RTPChannel : IDisposable
                 //Prevent Send to IPV4 while socket is IPV6 (Mono Error)
                 if (networkEndPoint.AddressFamily == AddressFamily.InterNetwork && sendSocket.AddressFamily != networkEndPoint.AddressFamily)
                 {
-                    networkEndPoint = new IPEndPoint(networkEndPoint.Address.MapToIPv6(), networkEndPoint.Port);
+                    networkEndPoint = m_mapToIPv6.Map(networkEndPoint);
                 }
 
                 //Fix ReceiveFrom logic if any previous exception happens
@@ -323,7 +405,37 @@ public class RTPChannel : IDisposable
                     m_rtpReceiver.BeginReceiveFrom();
                 }
 
-                sendSocket.BeginSendTo(buffer, 0, buffer.Length, SocketFlags.None, networkEndPoint, EndSendTo, new SendState(sendSocket, sendOn, networkEndPoint));
+#if NET8_0_OR_GREATER
+                var socketAddress = (sendOn == RTPChannelSocketsEnum.Control ? m_controlSocketAddress : m_rtpSocketAddress).Map(networkEndPoint);
+
+                // An async send makes the runtime watch the socket too, and wake up for every datagram sent on it
+                // from then on. So with a receive loop it's only for when the send buffer is full, which a
+                // non-blocking send reports as nothing sent.
+                if (m_receiveLoop != null && sendSocket.SendTo(new ReadOnlySpan<byte>(buffer, 0, length), SocketFlags.None, socketAddress) == length)
+                {
+                    return SocketError.Success;
+                }
+#elif NET6_0_OR_GREATER
+                var socketAddress = networkEndPoint;
+#endif
+#if NET6_0_OR_GREATER
+                // A datagram nearly always goes straight into the socket's send buffer. Then the send has completed
+                // here, and nothing was allocated for it.
+                var send = sendSocket.SendToAsync(new ReadOnlyMemory<byte>(buffer, 0, length), SocketFlags.None, socketAddress);
+                if (send.IsCompletedSuccessfully)
+                {
+                    send.GetAwaiter().GetResult();
+                }
+                else
+                {
+                    isPending = true;
+                    _ = EndSendToAsync(send, sendOn, networkEndPoint, returnToPool ? buffer : null);
+                }
+#else
+                sendSocket.BeginSendTo(buffer, 0, length, SocketFlags.None, networkEndPoint, EndSendTo,
+                    new SendState(sendSocket, sendOn, networkEndPoint, returnToPool ? buffer : null));
+                isPending = true;
+#endif
                 return SocketError.Success;
             }
             catch (ObjectDisposedException) // Thrown when socket is closed. Can be safely ignored.
@@ -332,6 +444,7 @@ public class RTPChannel : IDisposable
             }
             catch (SocketException sockExcp)
             {
+                LogSendFailure(sockExcp, sendOn, dstEndPoint);
                 return sockExcp.SocketErrorCode;
             }
             catch (Exception excp)
@@ -365,6 +478,29 @@ public class RTPChannel : IDisposable
         return sendResult;
     }
 
+#if NET6_0_OR_GREATER
+    /// <summary>
+    /// Ends a send on one of the channel's sockets that failed or could not complete at once.
+    /// </summary>
+    private static async Task EndSendToAsync(ValueTask<int> send, RTPChannelSocketsEnum sendOn, IPEndPoint destinationEndPoint, byte[] rented)
+    {
+        try
+        {
+            await send.ConfigureAwait(false);
+        }
+        catch (Exception excp)
+        {
+            LogSendFailure(excp, sendOn, destinationEndPoint);
+        }
+        finally
+        {
+            if (rented != null)
+            {
+                ArrayPool<byte>.Shared.Return(rented);
+            }
+        }
+    }
+#else
     /// <summary>
     /// Ends an async send on one of the channel's sockets.
     /// </summary>
@@ -375,24 +511,18 @@ public class RTPChannel : IDisposable
 
         try
         {
-            int bytesSent = sendState.Socket.EndSendTo(ar);
+            sendState.Socket.EndSendTo(ar);
         }
-        catch (SocketException sockExcp)
-        {
-            // Socket errors do not trigger a close. The reason being that there are genuine situations that can cause them during
-            // normal RTP operation. For example:
-            // - the RTP connection may start sending before the remote socket starts listening,
-            // - an on hold, transfer, etc. operation can change the RTP end point which could result in socket errors from the old
-            //   or new socket during the transition.
-            logger.LogWarning(sockExcp, "SocketException RTPChannel EndSendTo ({SocketErrorCode}) on {SendOn} socket to {DestinationEndPoint}. {Message}",
-                sockExcp.ErrorCode, sendState.SendOn, sendState.DestinationEndPoint, sockExcp.Message);
-        }
-        catch (ObjectDisposedException) // Thrown when socket is closed. Can be safely ignored.
-        { }
         catch (Exception excp)
         {
-            logger.LogError(excp, "Exception RTPChannel EndSendTo on {SendOn} socket to {DestinationEndPoint}. {Message}",
-                sendState.SendOn, sendState.DestinationEndPoint, excp.Message);
+            LogSendFailure(excp, sendState.SendOn, sendState.DestinationEndPoint);
+        }
+        finally
+        {
+            if (sendState.Rented != null)
+            {
+                ArrayPool<byte>.Shared.Return(sendState.Rented);
+            }
         }
     }
 
@@ -404,12 +534,34 @@ public class RTPChannel : IDisposable
         public Socket Socket { get; }
         public RTPChannelSocketsEnum SendOn { get; }
         public IPEndPoint DestinationEndPoint { get; }
+        public byte[] Rented { get; }
 
-        public SendState(Socket socket, RTPChannelSocketsEnum sendOn, IPEndPoint destinationEndPoint)
+        public SendState(Socket socket, RTPChannelSocketsEnum sendOn, IPEndPoint destinationEndPoint, byte[] rented)
         {
             Socket = socket;
             SendOn = sendOn;
             DestinationEndPoint = destinationEndPoint;
+            Rented = rented;
+        }
+    }
+#endif
+
+    private static void LogSendFailure(Exception excp, RTPChannelSocketsEnum sendOn, IPEndPoint destinationEndPoint)
+    {
+        if (excp is SocketException sockExcp)
+        {
+            // Socket errors do not trigger a close. The reason being that there are genuine situations that can cause them during
+            // normal RTP operation. For example:
+            // - the RTP connection may start sending before the remote socket starts listening,
+            // - an on hold, transfer, etc. operation can change the RTP end point which could result in socket errors from the old
+            //   or new socket during the transition.
+            logger.LogWarning(sockExcp, "SocketException RTPChannel EndSendTo ({SocketErrorCode}) on {SendOn} socket to {DestinationEndPoint}. {Message}",
+                sockExcp.ErrorCode, sendOn, destinationEndPoint, sockExcp.Message);
+        }
+        else if (excp is not ObjectDisposedException) // Thrown when socket is closed. Can be safely ignored.
+        {
+            logger.LogError(excp, "Exception RTPChannel EndSendTo on {SendOn} socket to {DestinationEndPoint}. {Message}",
+                sendOn, destinationEndPoint, excp.Message);
         }
     }
 

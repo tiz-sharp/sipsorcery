@@ -39,18 +39,24 @@ public class RTCPSessionNoActivityTimeoutUnitTest
         session.OnTimeout += (mediaType) => timeouts++;
 
         session.RecordRtpPacketReceived(ReceivedPacket(), DateTime.Now);
-        var lastActivity = session.LastActivityAt;
 
-        session.CheckNoActivityTimeout(lastActivity.AddSeconds(29));
+        session.CheckNoActivityTimeout(TimeSpan.FromSeconds(29));
         Assert.False(session.IsTimedOut);
 
-        session.CheckNoActivityTimeout(lastActivity.AddSeconds(31));
-        session.CheckNoActivityTimeout(lastActivity.AddSeconds(36));
+        session.CheckNoActivityTimeout(TimeSpan.FromSeconds(31));
+        session.CheckNoActivityTimeout(TimeSpan.FromSeconds(36));
         Assert.True(session.IsTimedOut);
         Assert.Equal(1, timeouts);
 
         session.RecordRtpPacketReceived(ReceivedPacket(), DateTime.Now);
         Assert.False(session.IsTimedOut);
+
+        // So does the end of a hold, after which the session can time out again.
+        session.CheckNoActivityTimeout(TimeSpan.FromSeconds(31));
+        session.RestartNoActivityTimeout();
+        Assert.False(session.IsTimedOut);
+        session.CheckNoActivityTimeout(TimeSpan.FromSeconds(31));
+        Assert.Equal(3, timeouts);
     }
 
     /// <summary>
@@ -69,18 +75,19 @@ public class RTCPSessionNoActivityTimeoutUnitTest
 
         session.RecordRtpPacketReceived(ReceivedPacket(), DateTime.Now);
 
-        session.CheckNoActivityTimeout(session.LastActivityAt.AddMilliseconds(1));
-        session.CheckNoActivityTimeout(session.LastActivityAt.AddDays(1));
+        session.CheckNoActivityTimeout(TimeSpan.FromMilliseconds(1));
+        session.CheckNoActivityTimeout(TimeSpan.FromDays(1));
 
         Assert.False(session.IsTimedOut);
         Assert.False(timedOut);
     }
 
     /// <summary>
-    /// A session that has never received anything times out counting from when it started.
+    /// A session that has never received anything times out counting from when it started, and the count starts again
+    /// with each packet. The times reported by packets, which follow the system clock, don't matter to it.
     /// </summary>
     [Fact]
-    public void TimesOutFromStartWhenNothingReceived()
+    public void QuietTimeCountsFromStartAndFromEachPacket()
     {
         var session = new RTCPSession(SDPMediaTypesEnum.audio, LOCAL_SSRC);
         session.NoActivityTimeoutMilliseconds = 10000;
@@ -88,12 +95,19 @@ public class RTCPSessionNoActivityTimeoutUnitTest
         try
         {
             session.Start();
+            Assert.InRange(session.QuietFor, TimeSpan.Zero, TimeSpan.FromSeconds(5));
 
-            session.CheckNoActivityTimeout(session.StartedAt.AddSeconds(9));
+            session.CheckNoActivityTimeout(TimeSpan.FromSeconds(9));
             Assert.False(session.IsTimedOut);
 
-            session.CheckNoActivityTimeout(session.StartedAt.AddSeconds(11));
+            session.CheckNoActivityTimeout(TimeSpan.FromSeconds(11));
             Assert.True(session.IsTimedOut);
+
+            Thread.Sleep(30);
+            var quietSinceStart = session.QuietFor;
+            session.RecordRtpPacketReceived(ReceivedPacket(), DateTime.Now.AddHours(-1));
+            Assert.True(session.QuietFor < quietSinceStart);
+            Assert.False(session.IsTimedOut);
         }
         finally
         {

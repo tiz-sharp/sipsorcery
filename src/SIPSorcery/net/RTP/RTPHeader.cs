@@ -74,7 +74,14 @@ public class RTPHeader
     /// Extract and load the RTP header from an RTP packet.
     /// </summary>
     /// <param name="packet"></param>
-    public RTPHeader(byte[] packet)
+    public RTPHeader(byte[] packet) : this(new ReadOnlySpan<byte>(packet))
+    { }
+
+    /// <summary>
+    /// Extract and load the RTP header from an RTP packet that is only part of a buffer, such as one just decrypted in
+    /// place.
+    /// </summary>
+    internal RTPHeader(ReadOnlySpan<byte> packet)
     {
         if (packet.Length < MIN_HEADER_LEN)
         {
@@ -82,9 +89,9 @@ public class RTPHeader
         }
 
         UInt16 firstWord = BinaryPrimitives.ReadUInt16BigEndian(packet);
-        SequenceNumber = BinaryPrimitives.ReadUInt16BigEndian(packet.AsSpan(2));
-        Timestamp = BinaryPrimitives.ReadUInt32BigEndian(packet.AsSpan(4));
-        SyncSource = BinaryPrimitives.ReadUInt32BigEndian(packet.AsSpan(8));
+        SequenceNumber = BinaryPrimitives.ReadUInt16BigEndian(packet.Slice(2));
+        Timestamp = BinaryPrimitives.ReadUInt32BigEndian(packet.Slice(4));
+        SyncSource = BinaryPrimitives.ReadUInt32BigEndian(packet.Slice(8));
 
 
         Version = firstWord >> 14;
@@ -100,15 +107,14 @@ public class RTPHeader
 
         if (HeaderExtensionFlag == 1 && (packet.Length >= (headerAndCSRCLength + 4)))
         {
-            ExtensionProfile = BinaryPrimitives.ReadUInt16BigEndian(packet.AsSpan(12 + 4 * CSRCCount));
+            ExtensionProfile = BinaryPrimitives.ReadUInt16BigEndian(packet.Slice(12 + 4 * CSRCCount));
             headerExtensionLength += 2;
-            ExtensionLength = BinaryPrimitives.ReadUInt16BigEndian(packet.AsSpan(14 + 4 * CSRCCount));
+            ExtensionLength = BinaryPrimitives.ReadUInt16BigEndian(packet.Slice(14 + 4 * CSRCCount));
             headerExtensionLength += 2 + ExtensionLength * 4;
 
             if (ExtensionLength > 0 && packet.Length >= (headerAndCSRCLength + 4 + ExtensionLength * 4))
             {
-                ExtensionPayload = new byte[ExtensionLength * 4];
-                Buffer.BlockCopy(packet, headerAndCSRCLength + 4, ExtensionPayload, 0, ExtensionLength * 4);
+                ExtensionPayload = packet.Slice(headerAndCSRCLength + 4, ExtensionLength * 4).ToArray();
             }
         }
 
@@ -154,12 +160,8 @@ public class RTPHeader
         // destination held before.
         header.Clear();
 
-        UInt16 firstWord = Convert.ToUInt16(Version * 16384 + PaddingFlag * 8192 + HeaderExtensionFlag * 4096 + CSRCCount * 256 + MarkerBit * 128 + PayloadType);
-
-        BinaryPrimitives.WriteUInt16BigEndian(header, firstWord);
-        BinaryPrimitives.WriteUInt16BigEndian(header.Slice(2), SequenceNumber);
-        BinaryPrimitives.WriteUInt32BigEndian(header.Slice(4), Timestamp);
-        BinaryPrimitives.WriteUInt32BigEndian(header.Slice(8), SyncSource);
+        WriteFixedFields(header, Version * 16384 + PaddingFlag * 8192 + HeaderExtensionFlag * 4096 + CSRCCount * 256 + MarkerBit * 128 + PayloadType,
+            SequenceNumber, Timestamp, SyncSource);
 
         if (HeaderExtensionFlag == 1)
         {
@@ -173,6 +175,21 @@ public class RTPHeader
         }
 
         return length;
+    }
+
+    /// <summary>
+    /// Writes the header of a packet with no CSRCs, padding or extensions, the <see cref="MIN_HEADER_LEN"/> bytes that
+    /// <see cref="WriteTo"/> would write for it, without the need for a header object.
+    /// </summary>
+    internal static void WriteMinimal(Span<byte> destination, int markerBit, int payloadType, ushort sequenceNumber, uint timestamp, uint syncSource) =>
+        WriteFixedFields(destination, RTP_VERSION * 16384 + markerBit * 128 + payloadType, sequenceNumber, timestamp, syncSource);
+
+    private static void WriteFixedFields(Span<byte> destination, int firstWord, ushort sequenceNumber, uint timestamp, uint syncSource)
+    {
+        BinaryPrimitives.WriteUInt16BigEndian(destination, Convert.ToUInt16(firstWord));
+        BinaryPrimitives.WriteUInt16BigEndian(destination.Slice(2), sequenceNumber);
+        BinaryPrimitives.WriteUInt32BigEndian(destination.Slice(4), timestamp);
+        BinaryPrimitives.WriteUInt32BigEndian(destination.Slice(8), syncSource);
     }
 
     /// <summary>
