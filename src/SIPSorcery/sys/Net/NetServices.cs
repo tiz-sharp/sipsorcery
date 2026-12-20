@@ -580,6 +580,13 @@ namespace SIPSorcery.Sys
                         if (portRange != null)
                         {
                             bindPort = walkTimer == null ? portRange.GetNextPort() : portRange.GetPortAfter(bindPort);
+
+                            if (protocolType == ProtocolType.Udp && portRange.IsHeld(bindAddress, bindPort))
+                            {
+                                // One of this process's own channels has it.
+                                bindAttempts++;
+                                continue;
+                            }
                         }
                         rtpSocket = CreateBoundSocket(bindPort, bindAddress, protocolType, requireEvenPort, useDualMode, portInUseLevel);
                         rtpSocket.ReceiveBufferSize = UDP_RECEIVE_BUFFER_SIZE;
