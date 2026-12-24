@@ -7,6 +7,7 @@ on:
   pull_request:
     branches:
       - master
+      - ci-base
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -14,8 +15,13 @@ concurrency:
 
 jobs:
   unit-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        processes: [ 1, 2 ]
     uses: ./.github/workflows/unit-tests.yml
     with:
+      processes: ${{ matrix.processes }}
       # macos-latest is arm64, and GitHub has too few of those: most jobs failed after waiting 15
       # minutes for one.
       runner: macos-26-intel
