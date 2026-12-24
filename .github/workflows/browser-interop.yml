@@ -26,7 +26,7 @@ on:
       - 'test/Test.Packages.props'
       - '.github/workflows/browser-interop.yml'
   pull_request:
-    branches: [master]
+    branches: [master, ci-base]
     paths:
       - 'src/SIPSorcery/**'
       - 'src/SIPSorceryMedia.Abstractions/**'
