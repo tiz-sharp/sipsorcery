@@ -16,4 +16,6 @@ jobs:
   unit-tests:
     uses: ./.github/workflows/unit-tests.yml
     with:
-      runner: macos-latest
+      # macos-latest is arm64, and GitHub has too few of those: most jobs failed after waiting 15
+      # minutes for one.
+      runner: macos-26-intel
