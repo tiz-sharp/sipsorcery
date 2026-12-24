@@ -17,7 +17,11 @@ jobs:
   unit-tests:
     uses: ./.github/workflows/unit-tests.yml
     with:
-      runner: macos-latest
+      runner: ${{ matrix.runner }}
       # GitHub runs five macOS jobs at a time for the whole organisation, and one that waits 15
       # minutes for a runner fails. So a pull request gets one, and .NET 11 waits for master.
       frameworks: ${{ github.event_name == 'pull_request' && '["net10.0"]' || '["net10.0", "net11.0"]' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ macos-latest, macos-26-intel, macos-15-intel ]
